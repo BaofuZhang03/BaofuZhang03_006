@@ -20,7 +20,7 @@ jobs:
     if: ${{ github.event_name == 'repository_dispatch' }}
     runs-on: ubuntu-latest
     outputs:
-      users_matrix: ${{ steps.build.outputs.users_matrix }}
+      user_indexes: ${{ steps.build.outputs.user_indexes }}
       dispatch_target: ${{ steps.meta.outputs.dispatch_target }}
 
     steps:
@@ -30,14 +30,20 @@ jobs:
           target="$(jq -r '.client_payload.dispatch_target // "github"' "$GITHUB_EVENT_PATH")"
           echo "dispatch_target=${target}" >> "$GITHUB_OUTPUT"
 
-      - name: Build user matrix from payload
+      - name: Build user index matrix
         id: build
         run: |
-          users=$(jq -c '.client_payload.users // [ .client_payload ]' "$GITHUB_EVENT_PATH")
-          echo "users_matrix=$users" >> "$GITHUB_OUTPUT"
+          indexes=$(jq -ec '
+            .client_payload | (.users // [.]) |
+            if type == "array" and length > 0 and length <= 256 and all(.[]; type == "object")
+            then keys
+            else error("Invalid reserve user list")
+            end
+          ' "$GITHUB_EVENT_PATH")
+          printf 'user_indexes=%s\n' "$indexes" >> "$GITHUB_OUTPUT"
 
   reserve-dispatch:
-    name: reserve-dispatch (${{ matrix.user.nickname || matrix.user.nickName || matrix.user.name || matrix.user.remark || matrix.user.username || '用户' }})
+    name: reserve-dispatch (user ${{ matrix.user_index }})
     if: ${{ github.event_name == 'repository_dispatch' && (needs.prepare-dispatch.outputs.dispatch_target == 'github' || needs.prepare-dispatch.outputs.dispatch_target == 'both') }}
     needs: prepare-dispatch
     runs-on: ubuntu-latest
@@ -45,16 +51,37 @@ jobs:
       fail-fast: false
       max-parallel: 10
       matrix:
-        user: ${{ fromJson(needs.prepare-dispatch.outputs.users_matrix) }}
+        user_index: ${{ fromJson(needs.prepare-dispatch.outputs.user_indexes) }}
 
     steps:
       - name: Checkout repo
+        id: checkout
         uses: actions/checkout@v4
+
+      - name: Read reservation task
+        id: task
+        env:
+          USER_INDEX: ${{ matrix.user_index }}
+        run: |
+          payload=$(jq -ec --argjson index "$USER_INDEX" '
+            .client_payload as $event |
+            ($event.users // [$event])[$index] as $user |
+            if ($user | type) != "object" then error("Missing reserve user")
+            else
+              ($event | {dispatch_id, school_id, school_name, trigger_date, result_center_url}
+                | with_entries(select(.value != null))) + $user
+            end
+          ' "$GITHUB_EVENT_PATH")
+          printf 'DISPATCH_PAYLOAD=%s\n' "$payload" >> "$GITHUB_ENV"
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
 
       - name: Install system dependencies
         run: |
@@ -79,17 +106,13 @@ jobs:
             -o Acquire::https::Timeout=20 \
             install -y --no-install-recommends libgl1 libglib2.0-0
 
-      - name: Install dependencies
-        run: |
-          pip install -r requirements.txt
-
       - name: Run reserve script
         id: run_reserve
         continue-on-error: true
         env:
           CX_USERNAME: ${{ secrets.CX_USERNAME }}
           CX_PASSWORD: ${{ secrets.CX_PASSWORD }}
-          DISPATCH_PAYLOAD: ${{ toJson(matrix.user) }}
+          PASSWORD_DECRYPTION_PRIVATE_KEY_B64: ${{ secrets.PASSWORD_DECRYPTION_PRIVATE_KEY_B64 }}
           CHAOJIYING_USERNAME: ${{ secrets.CHAOJIYING_USERNAME }}
           CHAOJIYING_PASSWORD: ${{ secrets.CHAOJIYING_PASSWORD }}
           CHAOJIYING_SOFT_ID: ${{ secrets.CHAOJIYING_SOFT_ID }}
@@ -108,25 +131,18 @@ jobs:
           exit "$code"
 
       - name: Report reserve result to center (dispatch)
-        if: ${{ always() }}
+        if: ${{ always() && steps.checkout.outcome == 'success' && steps.task.outcome == 'success' }}
         env:
-          DISPATCH_PAYLOAD: ${{ toJson(matrix.user) }}
-          RESERVE_RESULT_CENTER_URL_VAR: ${{ vars.RESERVE_RESULT_CENTER_URL }}
-          RESERVE_RESULT_CENTER_URL_SECRET: ${{ secrets.RESERVE_RESULT_CENTER_URL }}
+          RESERVE_RESULT_CENTER_URL: ${{ vars.RESERVE_RESULT_CENTER_URL || 'http://81.70.174.74' }}
           RESERVE_RESULT_REPORT_TOKEN: ${{ secrets.RESERVE_RESULT_REPORT_TOKEN }}
         run: |
-          export RESERVE_ACTION_RETURN_CODE="${RESERVE_ACTION_RETURN_CODE:-0}"
-          center_url="${RESERVE_RESULT_CENTER_URL_VAR:-$RESERVE_RESULT_CENTER_URL_SECRET}"
-          echo "result center configured: url=$([[ -n "$center_url" ]] && echo yes || echo no), token=$([[ -n "$RESERVE_RESULT_REPORT_TOKEN" ]] && echo yes || echo no)"
-          python scripts/report_github_reserve_result.py \
-            --log reserve.log \
-            --center-url "$center_url" \
-            --token "$RESERVE_RESULT_REPORT_TOKEN" || true
+          export RESERVE_ACTION_RETURN_CODE="${RESERVE_ACTION_RETURN_CODE:-1}"
+          python scripts/report_github_reserve_result.py --log reserve.log
 
       - name: Extract key logs
         if: ${{ always() }}
         env:
-          USER_NAME: ${{ matrix.user.nickname || matrix.user.nickName || matrix.user.name || matrix.user.remark || matrix.user.username || 'user' }}
+          USER_NAME: user-${{ matrix.user_index }}
         run: |
           user_name="${USER_NAME}"
           out_file="key_logs_${user_name}.txt"
@@ -154,14 +170,14 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: key-logs-dispatch-${{ matrix.user.nickname || matrix.user.nickName || matrix.user.name || matrix.user.remark || matrix.user.username || 'user' }}
+          name: key-logs-dispatch-user-${{ matrix.user_index }}
           path: key_logs_*.txt
           if-no-files-found: ignore
 
       - name: Send key logs to Feishu (dispatch)
         if: ${{ always() }}
         env:
-          USER_NAME: ${{ matrix.user.nickname || matrix.user.nickName || matrix.user.name || matrix.user.remark || matrix.user.username || 'user' }}
+          USER_NAME: user-${{ matrix.user_index }}
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
           FEISHU_BOT_WEBHOOK: ${{ secrets.FEISHU_BOT_WEBHOOK }}
         run: |
@@ -202,86 +218,6 @@ jobs:
             echo
             echo "结果中心上报、关键日志和飞书通知步骤已继续执行。"
           } >> "$GITHUB_STEP_SUMMARY"
-
-  forward-dispatch:
-    name: forward-dispatch-to-server
-    if: ${{ github.event_name == 'repository_dispatch' && needs.prepare-dispatch.outputs.dispatch_target == 'server_relay' }}
-    needs: prepare-dispatch
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Forward dispatch payload to server
-        run: |
-          dispatch_url="$(jq -r '.client_payload.server_url // ""' "$GITHUB_EVENT_PATH")"
-          dispatch_api_key="$(jq -r '.client_payload.server_api_key // ""' "$GITHUB_EVENT_PATH")"
-          dispatch_operation="$(jq -r '.client_payload.emergency.mode // "execute"' "$GITHUB_EVENT_PATH")"
-
-          if [[ -z "$dispatch_url" ]]; then
-            echo "client_payload.server_url is required"
-            exit 1
-          fi
-
-          # The API key is authentication metadata, not part of the reservation
-          # payload. Do not persist it in server_runs/*/payload.json.
-          payload="$(jq -c '.client_payload | del(.server_url, .server_api_key)' "$GITHUB_EVENT_PATH")"
-          if [[ -z "$payload" || "$payload" == "null" ]]; then
-            echo "client_payload missing from repository_dispatch event"
-            exit 1
-          fi
-
-          headers=(-H 'Content-Type: application/json')
-          if [[ -n "$dispatch_api_key" ]]; then
-            headers+=(-H "X-API-Key: $dispatch_api_key")
-          fi
-
-          : > /tmp/server_dispatch_resp.txt
-          set +e
-          http_code="$(curl -sS --http1.1 \
-            --connect-timeout 14 \
-            --max-time 35 \
-            --retry 3 \
-            --retry-delay 2 \
-            --retry-max-time 150 \
-            --retry-all-errors \
-            -o /tmp/server_dispatch_resp.txt \
-            -w '%{http_code}' \
-            -X POST "$dispatch_url" \
-            "${headers[@]}" \
-            --data-binary "$payload")"
-          curl_exit_code="$?"
-          set -e
-
-          http_code="${http_code:-000}"
-
-          echo "Server dispatch HTTP status: ${http_code}"
-          echo "Server dispatch operation: ${dispatch_operation}"
-          echo "curl exit code: ${curl_exit_code}"
-          echo "===== Server dispatch response ====="
-          cat /tmp/server_dispatch_resp.txt || true
-
-          {
-            echo "### 服务器中转结果"
-            echo
-            echo "- Dispatch URL: ${dispatch_url}"
-            echo "- Operation: ${dispatch_operation}"
-            echo "- HTTP Status: ${http_code}"
-            echo "- curl exit code: ${curl_exit_code}"
-            echo
-            echo '```json'
-            cat /tmp/server_dispatch_resp.txt
-            echo
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          if [[ "$curl_exit_code" -ne 0 ]]; then
-            echo "Server dispatch transport failed after retries (curl exit ${curl_exit_code})." >&2
-            echo "Check the server-dispatch service, Nginx /dispatch proxy, firewall/security-group rules, and whether the URL scheme matches the listener (http vs https)." >&2
-            exit "$curl_exit_code"
-          fi
-
-          if [[ ! "$http_code" =~ ^2 ]]; then
-            exit 1
-          fi
 
   reserve-manual:
     if: ${{ github.event_name == 'workflow_dispatch' }}
@@ -370,12 +306,11 @@ jobs:
       - name: Report reserve result to center (manual)
         if: ${{ always() && github.event.inputs.test_feishu_only != 'true' }}
         env:
-          RESERVE_RESULT_CENTER_URL_VAR: ${{ vars.RESERVE_RESULT_CENTER_URL }}
-          RESERVE_RESULT_CENTER_URL_SECRET: ${{ secrets.RESERVE_RESULT_CENTER_URL }}
+          RESERVE_RESULT_CENTER_URL: ${{ vars.RESERVE_RESULT_CENTER_URL || 'http://81.70.174.74' }}
           RESERVE_RESULT_REPORT_TOKEN: ${{ secrets.RESERVE_RESULT_REPORT_TOKEN }}
         run: |
           export RESERVE_ACTION_RETURN_CODE="${RESERVE_ACTION_RETURN_CODE:-0}"
-          center_url="${RESERVE_RESULT_CENTER_URL_VAR:-$RESERVE_RESULT_CENTER_URL_SECRET}"
+          center_url="$RESERVE_RESULT_CENTER_URL"
           echo "result center configured: url=$([[ -n "$center_url" ]] && echo yes || echo no), token=$([[ -n "$RESERVE_RESULT_REPORT_TOKEN" ]] && echo yes || echo no)"
           python scripts/report_github_reserve_result.py \
             --log reserve.log \

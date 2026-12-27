@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import pathlib
 import socket
 import sys
+import time
 from typing import Any
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -21,6 +23,7 @@ from server_store.report_reserve_results import (  # noqa: E402
     normalize_text,
     post_json,
 )
+from server_store.primary_server import discover_active_primary_url  # noqa: E402
 
 
 def load_json_text(text: str, default: Any) -> Any:
@@ -119,14 +122,16 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
-    log_path = pathlib.Path(args.log).expanduser().resolve()
-    if not log_path.exists():
-        print(json.dumps({"ok": True, "skipped": True, "reason": f"log not found: {log_path}"}, ensure_ascii=False))
-        return 0
-
     user = load_payload(args.payload_json)
-    if not isinstance(user, dict):
-        user = {}
+    is_dispatch = os.getenv("GITHUB_EVENT_NAME") == "repository_dispatch"
+    if is_dispatch and not user:
+        print(json.dumps({"ok": False, "error": "缺少分发用户信息"}, ensure_ascii=False))
+        return 1
+    log_path = pathlib.Path(args.log).expanduser().resolve()
+    has_log = log_path.is_file()
+    if not has_log and not is_dispatch:
+        print(json.dumps({"ok": True, "skipped": True, "reason": "log not found"}, ensure_ascii=False))
+        return 0
 
     started_at = first_log_time(log_path)
     try:
@@ -136,14 +141,15 @@ def main() -> int:
         started_time = None
     start_time = report_start_time(user)
     is_test_override = normalize_text(user.get("endtime_source"), 20) == "test_override"
-    if is_test_override or (started_time and start_time and started_time < start_time):
+    if is_test_override or (not is_dispatch and started_time and start_time and started_time < start_time):
         print(json.dumps({"ok": True, "skipped": True, "reason": "test run before formal endtime minus 10 minutes"}, ensure_ascii=False))
         return 0
 
     account = normalize_text(user.get("phone") or user.get("username") or os.getenv("CX_USERNAME"), 120)
     run_id = github_run_id() or f"github_{dt.datetime.now(BEIJING_TZ).strftime('%Y%m%d_%H%M%S')}"
+    dispatch_id = normalize_text(user.get("dispatch_id"), 120)
     summary = {
-        "run_id": run_id,
+        "run_id": dispatch_id or run_id,
         "started_at": started_at,
         "finished_at": finished_time(log_path),
     }
@@ -152,7 +158,7 @@ def main() -> int:
         "index": 1,
         "username": account,
         "log_path": str(log_path),
-        "returncode": int(os.getenv("RESERVE_ACTION_RETURN_CODE") or "0"),
+        "returncode": int(os.getenv("RESERVE_ACTION_RETURN_CODE") or ("0" if has_log else "1")),
         "started_at": summary["started_at"],
         "finished_at": summary["finished_at"],
     }
@@ -166,12 +172,17 @@ def main() -> int:
         ]
         if part
     )
+    if len(result["task_id"]) > 180:
+        result["task_id"] = "github_" + hashlib.sha256(result["task_id"].encode()).hexdigest()
+    if not has_log:
+        result["final_reason"] = "预约程序未生成运行日志，请查看 GitHub Actions 作业"
     result.setdefault("raw", {})
     result["raw"]["github"] = {
         "repository": os.getenv("GITHUB_REPOSITORY") or "",
         "runId": os.getenv("GITHUB_RUN_ID") or "",
         "runAttempt": os.getenv("GITHUB_RUN_ATTEMPT") or "",
         "job": os.getenv("GITHUB_JOB") or "",
+        "dispatchId": dispatch_id,
         "workflow": os.getenv("GITHUB_WORKFLOW") or "",
         "runUrl": f"https://github.com/{os.getenv('GITHUB_REPOSITORY', '')}/actions/runs/{os.getenv('GITHUB_RUN_ID', '')}",
     }
@@ -181,15 +192,32 @@ def main() -> int:
         return 0
 
     if not args.token:
-        print(json.dumps({"ok": True, "skipped": True, "reason": "RESERVE_RESULT_REPORT_TOKEN not configured"}, ensure_ascii=False))
-        return 0
-    if not str(args.center_url or "").strip():
-        print(json.dumps({"ok": True, "skipped": True, "reason": "RESERVE_RESULT_CENTER_URL not configured"}, ensure_ascii=False))
-        return 0
+        print(json.dumps({"ok": False, "error": "RESERVE_RESULT_REPORT_TOKEN 未配置"}, ensure_ascii=False))
+        return 1
+    center_url = discover_active_primary_url(user.get("result_center_url") or args.center_url)
+    if not center_url:
+        print(json.dumps({"ok": False, "error": "未检测到可用的结果中心主服务器"}, ensure_ascii=False))
+        return 1
 
-    response = post_json(f"{args.center_url.rstrip('/')}/api/reserve-results/report", args.token, result, 10)
-    print(json.dumps({"ok": bool(response.get("ok")), "response": response, "taskId": result.get("task_id")}, ensure_ascii=False, indent=2))
-    return 0 if response.get("ok") else 1
+    report_payload = {
+        "batch_id": dispatch_id or run_id,
+        "server_id": normalize_text(args.server_id, 120),
+        "results": [result],
+    }
+    for delay in (0, 1, 3):
+        if delay:
+            time.sleep(delay)
+        response = post_json(
+            f"{center_url}/api/internal/reserve-results/encrypted-batch-report",
+            args.token,
+            report_payload,
+            10,
+        )
+        if response.get("ok") or response.get("status") in {400, 401, 403, 404, 413, 422}:
+            break
+    accepted = response.get("ok") and result["task_id"] in (response.get("accepted") or [])
+    print(json.dumps({"ok": bool(accepted), "centerUrl": center_url, "response": response, "taskId": result["task_id"]}, ensure_ascii=False, indent=2))
+    return 0 if accepted else 1
 
 
 if __name__ == "__main__":

@@ -1,7 +1,14 @@
 import json
 import os
 from pathlib import Path
-from .encrypt import AES_Encrypt, AES_Decrypt, generate_captcha_key, enc, verify_param
+from .encrypt import (
+    AES_Encrypt,
+    AES_Decrypt,
+    encrypt_password_v2,
+    generate_captcha_key,
+    enc,
+    verify_param,
+)
 from .reserve import reserve
 
 

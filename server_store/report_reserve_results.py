@@ -7,15 +7,30 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import socket
 import sys
 import urllib.error
 import urllib.request
 from typing import Any
+from urllib.parse import urlparse
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+from server_store.primary_server import (
+    discover_active_primary_url,
+    is_primary_server_request,
+    load_primary_server_config,
+    load_primary_server_environment,
+    normalize_server_url,
+)
+from server_store.dispatch_payload_crypto import (
+    decrypt_dispatch_payload,
+    derive_dispatch_payload_key,
+    encrypt_dispatch_payload,
+)
 
 DEFAULT_PROJECT_ROOT = "/opt/Main_ChaoXingReserveSeat"
 DEFAULT_RESULT_CENTER_URL = ""
@@ -47,6 +62,18 @@ def normalize_seat(value: Any) -> str:
 
 def env_flag_enabled(name: str) -> bool:
     return normalize_text(os.getenv(name), 20).lower() in {"1", "true", "yes", "on"}
+
+
+def should_write_results_locally(center_url: str, primary_config: dict, local_host: str) -> bool:
+    center_host = urlparse(center_url).hostname or ""
+    primary_host = urlparse(primary_config.get("primaryUrl", "")).hostname or ""
+    return bool(
+        primary_config.get("state") == "active"
+        and local_host
+        and local_host == primary_host
+        and center_host == local_host
+        and is_primary_server_request(local_host, primary_config)
+    )
 
 
 def mask_account(account: str) -> str:
@@ -316,6 +343,8 @@ def iter_today_run_dirs(
         summary_path = entry / "summary.json"
         payload_path = entry / "payload.json"
         if not summary_path.exists() and not payload_path.exists():
+            continue
+        if not summary_path.exists() and load_json(payload_path, {}).get("dispatch_id"):
             continue
         if not summary_path.exists() and run_is_active(entry):
             continue
@@ -1021,20 +1050,32 @@ def build_result(run_dir: pathlib.Path, summary: dict, payload: dict, item: dict
 
 
 def post_json(url: str, token: str, payload: dict, timeout: float) -> dict:
-    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    encrypted_report = urlparse(url).path.endswith("/api/internal/reserve-results/encrypted-batch-report")
+    request_payload = payload
+    report_cipher_key = ""
+    if encrypted_report:
+        report_cipher_key = derive_dispatch_payload_key(token, "reserve-result-report-v1")
+        request_payload = {
+            "encrypted_payload": encrypt_dispatch_payload(
+                {"report_token": token, "payload": payload}, report_cipher_key
+            )
+        }
+    data = json.dumps(request_payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    if not encrypted_report:
+        headers["X-Result-Token"] = token
     req = urllib.request.Request(
         url,
         data=data,
-        headers={
-            "Content-Type": "application/json; charset=utf-8",
-            "X-Result-Token": token,
-        },
+        headers=headers,
         method="POST",
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8", errors="ignore")
             parsed = json.loads(body) if body else {}
+            if encrypted_report:
+                parsed = decrypt_dispatch_payload(parsed.get("encrypted_result"), report_cipher_key)
             parsed["_httpStatus"] = getattr(resp, "status", 0)
             return parsed
     except urllib.error.HTTPError as exc:
@@ -1203,11 +1244,19 @@ def main() -> int:
 
     project_root = pathlib.Path(args.project_root).expanduser().resolve()
     runs_dir = project_root / "server_runs"
-    center_url = normalize_text(os.getenv("RESERVE_RESULT_CENTER_URL") or DEFAULT_RESULT_CENTER_URL, 300).rstrip("/")
+    configured_center_url = normalize_text(os.getenv("RESERVE_RESULT_CENTER_URL") or DEFAULT_RESULT_CENTER_URL, 300).rstrip("/")
+    primary_config = load_primary_server_config()
+    center_url = discover_active_primary_url(configured_center_url)
+    if not center_url and primary_config.get("state") == "active":
+        center_url = primary_config.get("primaryUrl", "")
     token = normalize_text(os.getenv("RESERVE_RESULT_REPORT_TOKEN"), 500)
     server_id = normalize_text(os.getenv("RESERVE_RESULT_SERVER_ID") or socket.gethostname(), 120)
     timeout = float(os.getenv("RESERVE_RESULT_REPORT_TIMEOUT", "8") or "8")
-    local_db_mode = env_flag_enabled("ENABLE_RESERVE_RESULT_CENTER") or env_flag_enabled("RESERVE_RESULT_LOCAL_WRITE")
+    environment = load_primary_server_environment()
+    local_host = normalize_text(environment.get("SERVER_PUBLIC_IP") or os.getenv("SERVER_PUBLIC_IP"), 120)
+    local_db_mode = should_write_results_locally(center_url, primary_config, local_host)
+    relay_url = normalize_server_url(environment.get("USER_SERVICE_HOME_URL", ""))
+    report_center_url = relay_url or center_url
 
     if args.run_dir:
         run_dirs = [pathlib.Path(args.run_dir).expanduser().resolve()]
@@ -1258,6 +1307,9 @@ def main() -> int:
         return 0
     if local_db_mode:
         response = write_results_to_local_db(all_results)
+    elif not report_center_url:
+        print("No active reserve result center was found", file=sys.stderr)
+        return 2
     elif not token:
         print("RESERVE_RESULT_REPORT_TOKEN is required", file=sys.stderr)
         return 2
@@ -1265,7 +1317,7 @@ def main() -> int:
         batch_id = f"{server_id}_{beijing_now().strftime('%Y%m%d_%H%M%S')}"
         max_batch_bytes = int(os.getenv("RESERVE_RESULT_REPORT_BATCH_BYTES", str(DEFAULT_REPORT_BATCH_BYTES)))
         response = post_results_in_batches(
-            f"{center_url}/api/reserve-results/batch-report",
+            f"{report_center_url}/api/internal/reserve-results/encrypted-batch-report",
             token,
             all_results,
             server_id,
@@ -1275,11 +1327,16 @@ def main() -> int:
         )
     ok = bool(response.get("ok"))
     reported_ids = set(response.get("accepted") or [])
+    confirmed_runs = []
     for run in processed_runs:
         run_dir = runs_dir / run["runId"]
         run_results = load_json(run_dir / PROCESSED_RESULTS_FILE, {}).get("results") or []
         run_ids = {item.get("task_id") for item in run_results if isinstance(item, dict)}
         reported = bool(run_ids) and run_ids.issubset(reported_ids)
+        if reported:
+            confirmed_runs.append(run_dir)
+        elif run_ids:
+            ok = False
         save_json(
             run_dir / REPORT_STATE_FILE,
             {
@@ -1289,6 +1346,11 @@ def main() -> int:
                 "response": response,
             },
         )
+
+    ephemeral_mode = env_flag_enabled("DISPATCH_EPHEMERAL_MODE")
+    if ephemeral_mode and ok:
+        for run_dir in confirmed_runs:
+            shutil.rmtree(run_dir, ignore_errors=True)
 
     print(json.dumps({"ok": ok, "window": args.window, "runs": processed_runs, "skippedRuns": skipped_runs, "skippedTestRuns": skipped_test_runs, "response": response}, ensure_ascii=False, indent=2))
     return 0 if ok else 1

@@ -1,3 +1,4 @@
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
@@ -195,6 +196,8 @@ server_store/
 !server_store/
 server_store/*
 !server_store/report_reserve_results.py
+!server_store/primary_server.py
+server_store/primary_server_config.json
 !server_store/renewal_scan.py
 deploy/
 !deploy/
@@ -225,3 +228,34 @@ tests/
 deploy/
 deploy_*.sh
 workers/
+
+# Primary scheduling and encrypted executor-control files
+!server_store/
+server_store/*
+!server_store/primary_server.py
+!server_store/reserve_scheduler.py
+!server_store/dispatch_payload_crypto.py
+!server_store/report_reserve_results.py
+!qianduan/
+qianduan/*
+!qianduan/server_api_example.py
+!qianduan/primary-server.js
+!workers/
+!workers/tongyi/
+workers/tongyi/*
+!workers/tongyi/src/
+workers/tongyi/src/*
+!workers/tongyi/src/worker.js
+!deploy/
+!deploy/systemd/
+!deploy/systemd/seat-reserve-scheduler.service
+!deploy_server.sh
+!deploy_qianduan_server.sh
+!seat-qianduan.env.example
+!tests/
+tests/*
+!tests/test_primary_server_config.py
+!tests/test_reserve_scheduler_dispatch.py
+!tests/test_virtual_server_dispatch.py
+!tests/reserve_dispatch_worker_test.mjs
+!tests/conflict_group_ui_test.mjs

@@ -6,6 +6,7 @@ import logging
 import datetime
 import threading
 import random
+import re
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from logging.handlers import TimedRotatingFileHandler
@@ -19,6 +20,9 @@ class BeijingFormatter(logging.Formatter):
         if datefmt:
             return dt.strftime(datefmt)
         return dt.isoformat()
+
+    def format(self, record):
+        return re.sub(r"(?<!\d)(1\d{2})\d{4}(\d{4})(?!\d)", r"\1****\2", super().format(record))
 
 
 _formatter = BeijingFormatter(

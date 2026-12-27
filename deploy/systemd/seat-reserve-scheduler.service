@@ -1,0 +1,15 @@
+[Unit]
+Description=Primary server reservation task scheduler
+After=network-online.target seat-qianduan.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/Main_ChaoXingReserveSeat
+EnvironmentFile=-/etc/seat-qianduan.env
+ExecStart=/opt/Main_ChaoXingReserveSeat/.venv/bin/python /opt/Main_ChaoXingReserveSeat/server_store/reserve_scheduler.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
